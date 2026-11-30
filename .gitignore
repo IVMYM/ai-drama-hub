@@ -1,0 +1,61 @@
+# 本地数据与密钥
+.env
+.env.local
+.env.*.local
+data/
+media/
+outputs/
+logs/
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+*.egg-info/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# 构建与缓存
+dist/
+build/
+.cache/
+*.tmp
+*.temp
+
+# 笔记本与系统杂项
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+# 运行产物（成片、首帧、音频、导出包）不要入库
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.mp4
+*.webm
+*.mov
+*.wav
+*.mp3
+*.flac
+*.srt
+*.ass
+oauth_token*
+*credentials*
+*.pem
+*.key
