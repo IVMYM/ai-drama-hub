@@ -1,0 +1,83 @@
+# AI Drama Hub — VPS 控制面（FastAPI + Redis + MinIO）
+# 启动前：cp .env.example .env，并把其中的占位符改成随机密钥与你的 HTTPS 域名。
+# 启动：  docker compose up -d
+#
+# 网络原则：
+# - 只对外暴露网关 FastAPI 端口。Kaggle / 智算 / Colab Worker 只访问这个端口，不直连 Redis 或 MinIO。
+# - Redis 不映射到宿主机，只出现在内部网络。
+# - MinIO 端口默认绑定 127.0.0.1，必须再套 Nginx/Caddy HTTPS 反代后才能给 Toonflow 用。
+
+name: ai-drama-hub
+
+services:
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--save", "60", "1000"]
+    volumes:
+      - ./data/redis:/data
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    # 故意不声明 ports：Redis 不对宿主机、不对公网开放。
+
+  minio:
+    image: minio/minio:latest
+    restart: unless-stopped
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:?请在 .env 中设置 MINIO_ACCESS_KEY}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:?请在 .env 中设置 MINIO_SECRET_KEY}
+    ports:
+      # 默认只绑回环地址。PUBLIC_MINIO_URL 应指向反向代理后的 HTTPS 地址。
+      - "${MINIO_API_BIND:-127.0.0.1:9000}:9000"
+      - "${MINIO_CONSOLE_BIND:-127.0.0.1:9001}:9001"
+    volumes:
+      - ./data/minio:/data
+    networks:
+      - internal
+      - frontend
+
+  gateway:
+    build: ./vps
+    restart: unless-stopped
+    ports:
+      - "${GATEWAY_PORT:-8000}:8000"
+    env_file:
+      - .env
+    environment:
+      # 容器内服务名，覆盖 .env 里给本机调试用的 localhost 地址。
+      REDIS_URL: redis://redis:6379/0
+      MINIO_ENDPOINT: minio:9000
+      MINIO_SECURE: "false"
+    depends_on:
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    networks:
+      - internal
+      - frontend
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+networks:
+  # Redis 只挂这条隔离网络，没有出网路由，也没有宿主机端口。
+  internal:
+    internal: true
+  # 网关（以及可选的本机 MinIO 反代）走这条网络接收外部流量。
+  frontend:
