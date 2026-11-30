@@ -81,6 +81,14 @@ if not CAPABILITIES:
     print("CAPABILITIES 只能包含 image 和/或 video，例如：image 或 video,image", file=sys.stderr)
     sys.exit(1)
 
+# json（默认）：加载 workflows/flux_image.json。
+# builtin-flux-pulid：使用分享稿中的 Kaggle 内置 Flux FP8 + 可选 PuLID 节点图，
+# 无需预先导出 JSON。仅用于 Kaggle 一键 Notebook。
+WORKFLOW_MODE = os.getenv("WORKFLOW_MODE", "json").strip() or "json"
+if WORKFLOW_MODE not in {"json", "builtin-flux-pulid"}:
+    print("WORKFLOW_MODE 只能是 json 或 builtin-flux-pulid", file=sys.stderr)
+    sys.exit(1)
+
 TLS_VERIFY = _env_bool("WORKER_TLS_VERIFY", True)
 COMFY_TIMEOUT_SEC = int(os.getenv("COMFY_TIMEOUT_SEC", "1800"))
 WORKFLOWS_DIR = Path(
@@ -130,7 +138,19 @@ def _upload_image_to_comfy(name: str, image_bytes: bytes) -> str:
         timeout=60,
     )
     resp.raise_for_status()
-    return name
+    try:
+        stored = (resp.json() or {}).get("name")
+    except Exception:
+        stored = None
+    return stored or name
+
+
+def _download_bytes(url: str) -> bytes:
+    resp = httpx.get(url, timeout=60, follow_redirects=True, verify=TLS_VERIFY)
+    resp.raise_for_status()
+    if not resp.content:
+        raise RuntimeError(f"下载为空: {url}")
+    return resp.content
 
 
 def inject_workflow(task: dict) -> dict:
@@ -139,6 +159,11 @@ def inject_workflow(task: dict) -> dict:
     节点 ID 必须与导出的 workflow API JSON 一致；不要假设仓库里自带现成图。
     """
     params = task["params"]
+    if task["task_type"] == "image" and WORKFLOW_MODE == "builtin-flux-pulid":
+        from kaggle_flux_workflow import build_flux_workflow
+
+        return build_flux_workflow(task, _upload_image_to_comfy, _download_bytes)
+
     if task["task_type"] == "image":
         wf = _load_workflow("flux_image.json")
         _set_input(wf, FLUX_PROMPT_NODE, "text", params["prompt"], "flux_image.json")
@@ -156,7 +181,7 @@ def inject_workflow(task: dict) -> dict:
         ref_url = params.get("ref_image_url")
         if ref_url and FLUX_REF_IMAGE_NODE:
             img_name = f"{task['task_id']}_ref.png"
-            img_bytes = httpx.get(ref_url, timeout=60, follow_redirects=True).content
+            img_bytes = _download_bytes(ref_url)
             _upload_image_to_comfy(img_name, img_bytes)
             _set_input(wf, FLUX_REF_IMAGE_NODE, "image", img_name, "flux_image.json")
         elif ref_url and not FLUX_REF_IMAGE_NODE:
@@ -169,9 +194,7 @@ def inject_workflow(task: dict) -> dict:
     if task["task_type"] == "video":
         wf = _load_workflow("wan_video.json")
         img_name = f"{task['task_id']}_init.png"
-        img_resp = httpx.get(params["image_url"], timeout=60, follow_redirects=True)
-        img_resp.raise_for_status()
-        _upload_image_to_comfy(img_name, img_resp.content)
+        _upload_image_to_comfy(img_name, _download_bytes(params["image_url"]))
         _set_input(wf, WAN_IMAGE_NODE, "image", img_name, "wan_video.json")
         _set_input(wf, WAN_PROMPT_NODE, "text", params.get("prompt", ""), "wan_video.json")
         if WAN_DURATION_NODE:
@@ -267,7 +290,7 @@ def start_heartbeat(task_id: str, stop_event: threading.Event) -> None:
 
 def main_loop() -> None:
     print(f"[Worker {WORKER_ID}] 启动，监听能力: {CAPABILITIES}，网关: {VPS_URL}", flush=True)
-    print(f"[Worker] 工作流目录: {WORKFLOWS_DIR}", flush=True)
+    print(f"[Worker] 工作流模式: {WORKFLOW_MODE}，目录: {WORKFLOWS_DIR}", flush=True)
     while True:
         try:
             resp = httpx.post(

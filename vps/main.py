@@ -2,6 +2,7 @@
 
 VPS 只做控制面，不跑任何模型推理。Kaggle / 智算 / Colab 上的 Worker
 通过 HTTPS 访问本服务的 FastAPI 端口领取任务并回传成品，无需直连 Redis 或 MinIO。
+整集素材就绪后，由本进程在 CPU 上触发 FFmpeg 合片。
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import io
 import json
 import logging
 import os
+import shutil
 import time
 import uuid
 from contextlib import asynccontextmanager, suppress
@@ -23,7 +25,9 @@ from fastapi import FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from minio import Minio
 from minio.error import S3Error
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from assembler import assemble_episode_task, probe_duration_bytes
 
 logging.basicConfig(
     level=logging.INFO,
@@ -39,6 +43,27 @@ _LEAKED_DRAFT_SECRETS = frozenset(
         "worker-secret-token-123",
     }
 )
+
+CONTENT_TYPES = {
+    "image": "image/png",
+    "video": "video/mp4",
+    "audio": "audio/wav",
+}
+
+TASK_PREFIXES = {"image": "img", "video": "vid", "audio": "aud"}
+
+# 对象键目录与扩展名。合片屏障必须与入队/回传使用同一套约定：
+#   传了可用 shot_id  → images/{shot_id}.png / videos/{shot_id}.mp4 / audio/{shot_id}.wav
+#   否则              → {folder}/cache_{digest}.{ext}（无法参与自动合片）
+ASSET_SPEC = {
+    "image": ("images", "png"),
+    "video": ("videos", "mp4"),
+    "audio": ("audio", "wav"),
+}
+
+ALLOWED_MOTIONS = {"zoom_in", "zoom_out", "pan_left", "pan_right"}
+ALLOWED_ENGINES = {"fish-speech", "cosyvoice"}
+_bg_tasks: set[asyncio.Task] = set()
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -101,6 +126,7 @@ def load_settings() -> dict[str, Any]:
         "task_heartbeat_timeout_sec": _env_int("TASK_HEARTBEAT_TIMEOUT_SEC", 120, minimum=30),
         "watchdog_interval_sec": _env_int("WATCHDOG_INTERVAL_SEC", 30, minimum=5),
         "max_upload_bytes": _env_int("MAX_UPLOAD_BYTES", 512 * 1024 * 1024, minimum=1024),
+        "assembly_lock_ttl_sec": _env_int("ASSEMBLY_LOCK_TTL_SEC", 7200, minimum=60),
         "cors_origins": [
             origin.strip()
             for origin in os.getenv("CORS_ORIGINS", "").split(",")
@@ -198,18 +224,37 @@ async def watchdog_loop() -> None:
         await asyncio.sleep(interval)
 
 
+def _spawn(coro, name: Optional[str] = None) -> asyncio.Task:
+    task = asyncio.create_task(coro, name=name)
+    _bg_tasks.add(task)
+
+    def _done(done: asyncio.Task) -> None:
+        _bg_tasks.discard(done)
+        if done.cancelled():
+            return
+        exc = done.exception()
+        if exc is not None:
+            log.error("后台任务 %s 失败: %s", done.get_name(), exc)
+
+    task.add_done_callback(_done)
+    return task
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global settings, r, minio_client
     settings = load_settings()
     r = aioredis.from_url(settings["redis_url"], decode_responses=True)
     minio_client = await asyncio.to_thread(init_minio, settings)
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        log.warning("未找到 ffmpeg/ffprobe，配音测时长与自动合片将失败。请使用仓库中的 vps/Dockerfile 构建镜像。")
     wd_task = asyncio.create_task(watchdog_loop(), name="watchdog")
     log.info(
-        "网关已启动（桶=%s，生图等待=%ss，心跳超时=%ss）",
+        "网关已启动（桶=%s，生图等待=%ss，心跳超时=%ss，合片锁 TTL=%ss）",
         settings["minio_bucket"],
         settings["image_wait_timeout_sec"],
         settings["task_heartbeat_timeout_sec"],
+        settings["assembly_lock_ttl_sec"],
     )
     try:
         yield
@@ -217,6 +262,12 @@ async def lifespan(app: FastAPI):
         wd_task.cancel()
         with suppress(asyncio.CancelledError):
             await wd_task
+        pending = [t for t in list(_bg_tasks) if not t.done()]
+        for t in pending:
+            t.cancel()
+        for t in pending:
+            with suppress(asyncio.CancelledError):
+                await t
         if r is not None:
             await r.aclose()
 
@@ -238,16 +289,40 @@ if _cors:
     )
 
 
+def sanitize_shot_id(shot_id: Optional[str]) -> Optional[str]:
+    """只保留字母、数字、``-``、``_``。清洗后为空则视为不可用。"""
+    if not shot_id:
+        return None
+    safe = "".join(c for c in shot_id.strip() if c.isalnum() or c in ("-", "_"))
+    return safe or None
+
+
+def require_safe_id(value: str, field_name: str) -> str:
+    safe = sanitize_shot_id(value)
+    if not safe or safe != value.strip():
+        raise ValueError(
+            f"{field_name} 只能包含字母、数字、连字符和下划线，且不能为空"
+        )
+    return safe
+
+
 def make_object_key(
-    task_type: str, ext: str, shot_id: Optional[str], fingerprint: str
+    folder: str, ext: str, shot_id: Optional[str], fingerprint: str
 ) -> str:
     """确定性路径：传了可用的 shot_id 按分镜存，否则按参数哈希存。"""
-    if shot_id:
-        safe_id = "".join(c for c in shot_id if c.isalnum() or c in ("-", "_"))
-        if safe_id:
-            return f"{task_type}/{safe_id}.{ext}"
+    safe_id = sanitize_shot_id(shot_id)
+    if safe_id:
+        return f"{folder}/{safe_id}.{ext}"
     digest = hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()[:16]
-    return f"{task_type}/cache_{digest}.{ext}"
+    return f"{folder}/cache_{digest}.{ext}"
+
+
+def shot_asset_key(folder: str, ext: str, shot_id: str) -> str:
+    """合片屏障使用的分镜键：必须带可用 shot_id，绝不回退到哈希键。"""
+    safe = sanitize_shot_id(shot_id)
+    if not safe:
+        raise ValueError(f"shot_id 不可用，无法推导对象键: {shot_id!r}")
+    return f"{folder}/{safe}.{ext}"
 
 
 def _public_url(object_key: str) -> str:
@@ -289,12 +364,24 @@ def verify_worker(x_worker_token: Optional[str]) -> None:
         raise HTTPException(status_code=401, detail="Invalid Worker Token")
 
 
+def _optional_http_url(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    value = value.strip()
+    if not value:
+        return None
+    if not (value.startswith("http://") or value.startswith("https://")):
+        raise ValueError("必须是 http 或 https URL")
+    return value
+
+
 class ImageGenRequest(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=8000)
     model: str = Field(default="flux-dev-pulid", min_length=1, max_length=128)
     size: str = Field(default="1024x576", pattern=r"^[0-9]{2,5}x[0-9]{2,5}$")
     n: int = Field(default=1, ge=1, le=8)
     shot_id: Optional[str] = Field(default=None, max_length=128)
+    episode_id: Optional[str] = Field(default=None, max_length=128)
     ref_image_url: Optional[str] = Field(default=None, max_length=2048)
     seed: int = Field(default=42, ge=0, le=2**63 - 1)
     force_regenerate: bool = False
@@ -315,13 +402,20 @@ class ImageGenRequest(BaseModel):
             raise ValueError("size 宽高需在 16–4096 之间")
         return value
 
-    @field_validator("shot_id", "ref_image_url")
+    @field_validator("shot_id", "episode_id", "ref_image_url")
     @classmethod
     def empty_to_none(cls, value: Optional[str]) -> Optional[str]:
         if value is None:
             return None
         value = value.strip()
         return value or None
+
+    @field_validator("shot_id", "episode_id")
+    @classmethod
+    def safe_ids_image(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        return require_safe_id(value, "shot_id 或 episode_id")
 
     @field_validator("ref_image_url")
     @classmethod
@@ -337,6 +431,7 @@ class VideoGenRequest(BaseModel):
     model: str = Field(default="wan2.1-i2v", min_length=1, max_length=128)
     duration_sec: int = Field(default=5, ge=1, le=60)
     shot_id: Optional[str] = Field(default=None, max_length=128)
+    episode_id: Optional[str] = Field(default=None, max_length=128)
     force_regenerate: bool = False
 
     @field_validator("image_url")
@@ -347,13 +442,127 @@ class VideoGenRequest(BaseModel):
             raise ValueError("image_url 必须是 http 或 https URL")
         return value
 
-    @field_validator("shot_id")
+    @field_validator("shot_id", "episode_id")
     @classmethod
     def empty_shot_to_none(cls, value: Optional[str]) -> Optional[str]:
         if value is None:
             return None
         value = value.strip()
-        return value or None
+        if not value:
+            return None
+        return require_safe_id(value, "shot_id 或 episode_id")
+
+
+class AudioGenRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=8000)
+    character: str = Field(..., min_length=1, max_length=128)
+    ref_audio_url: str = Field(..., min_length=8, max_length=2048)
+    ref_text: str = Field(default="", max_length=8000)
+    engine: str = Field(default="fish-speech", min_length=1, max_length=32)
+    shot_id: str = Field(..., min_length=1, max_length=128)
+    episode_id: Optional[str] = Field(default=None, max_length=128)
+    force_regenerate: bool = False
+
+    @field_validator("text", "character", "ref_text", "engine")
+    @classmethod
+    def strip_text(cls, value: str) -> str:
+        return (value or "").strip()
+
+    @field_validator("text")
+    @classmethod
+    def text_required(cls, value: str) -> str:
+        if not value:
+            raise ValueError("text 不能为空")
+        return value
+
+    @field_validator("engine")
+    @classmethod
+    def check_engine(cls, value: str) -> str:
+        value = value.lower()
+        if value not in ALLOWED_ENGINES:
+            raise ValueError("engine 只能是 fish-speech 或 cosyvoice")
+        return value
+
+    @field_validator("ref_audio_url")
+    @classmethod
+    def check_ref_audio(cls, value: str) -> str:
+        value = value.strip()
+        if not (value.startswith("http://") or value.startswith("https://")):
+            raise ValueError("ref_audio_url 必须是 http 或 https URL")
+        return value
+
+    @field_validator("shot_id")
+    @classmethod
+    def check_shot_id(cls, value: str) -> str:
+        return require_safe_id(value, "shot_id")
+
+    @field_validator("episode_id")
+    @classmethod
+    def empty_episode(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        return require_safe_id(value, "episode_id")
+
+
+class ShotSpec(BaseModel):
+    shot_id: str = Field(..., min_length=1, max_length=128)
+    dialogue: str = Field(default="", max_length=8000)
+    visual_type: str = Field(default="image", max_length=16)
+    motion: str = Field(default="zoom_in", max_length=32)
+    fallback_duration: float = Field(default=3.0, ge=0.2, le=120.0)
+
+    @field_validator("shot_id")
+    @classmethod
+    def check_shot_id(cls, value: str) -> str:
+        return require_safe_id(value, "shot_id")
+
+    @field_validator("dialogue", "visual_type", "motion")
+    @classmethod
+    def strip_fields(cls, value: str) -> str:
+        return (value or "").strip()
+
+    @field_validator("visual_type")
+    @classmethod
+    def check_visual_type(cls, value: str) -> str:
+        value = value.lower()
+        if value not in {"image", "video"}:
+            raise ValueError("visual_type 只能是 image 或 video")
+        return value
+
+    @field_validator("motion")
+    @classmethod
+    def check_motion(cls, value: str) -> str:
+        value = value.lower() or "zoom_in"
+        if value not in ALLOWED_MOTIONS:
+            raise ValueError("motion 只能是 zoom_in / zoom_out / pan_left / pan_right")
+        return value
+
+
+class EpisodeRegisterRequest(BaseModel):
+    episode_id: str = Field(..., min_length=1, max_length=128)
+    shots: list[ShotSpec] = Field(..., min_length=1, max_length=200)
+    bgm_url: Optional[str] = Field(default=None, max_length=2048)
+    bgm_volume: float = Field(default=0.15, ge=0.0, le=1.0)
+
+    @field_validator("episode_id")
+    @classmethod
+    def check_episode_id(cls, value: str) -> str:
+        return require_safe_id(value, "episode_id")
+
+    @field_validator("bgm_url")
+    @classmethod
+    def check_bgm(cls, value: Optional[str]) -> Optional[str]:
+        try:
+            return _optional_http_url(value)
+        except ValueError as exc:
+            raise ValueError("bgm_url 必须是 http 或 https URL") from exc
+
+    @model_validator(mode="after")
+    def unique_shots(self) -> "EpisodeRegisterRequest":
+        ids = [shot.shot_id for shot in self.shots]
+        if len(ids) != len(set(ids)):
+            raise ValueError("同一集内 shot_id 不能重复")
+        return self
 
 
 class WorkerPullRequest(BaseModel):
@@ -374,18 +583,18 @@ class WorkerPullRequest(BaseModel):
         allowed = []
         for item in value:
             cap = item.strip().lower()
-            if cap in {"image", "video"} and cap not in allowed:
+            if cap in {"image", "video", "audio"} and cap not in allowed:
                 allowed.append(cap)
         if not allowed:
-            raise ValueError("capabilities 只能是 image 和/或 video")
+            raise ValueError("capabilities 只能是 image、video 和/或 audio")
         return allowed
 
 
 async def _enqueue(task_type: str, object_key: str, params: dict[str, Any]) -> str:
     assert r is not None
-    prefix = "img" if task_type == "image" else "vid"
+    prefix = TASK_PREFIXES.get(task_type, "tsk")
     task_id = f"{prefix}_{uuid.uuid4().hex[:12]}"
-    task_payload = {
+    task_payload: dict[str, Any] = {
         "task_id": task_id,
         "task_type": task_type,
         "status": "queued",
@@ -395,6 +604,10 @@ async def _enqueue(task_type: str, object_key: str, params: dict[str, Any]) -> s
         "created_at": time.time(),
         "retries": 0,
     }
+    if params.get("episode_id"):
+        task_payload["episode_id"] = params["episode_id"]
+    if params.get("shot_id"):
+        task_payload["shot_id"] = params["shot_id"]
     await r.hset("tasks:data", task_id, json.dumps(task_payload, ensure_ascii=False))
     await r.rpush(f"queue:{task_type}", task_id)
     return task_id
@@ -411,6 +624,108 @@ def _reject_stale_worker(task: dict[str, Any], x_worker_id: Optional[str]) -> No
         )
 
 
+def _manifest_shot(shot: ShotSpec) -> dict[str, Any]:
+    folder, ext = ASSET_SPEC["video" if shot.visual_type == "video" else "image"]
+    item = shot.model_dump()
+    item["visual_key"] = shot_asset_key(folder, ext, shot.shot_id)
+    item["audio_key"] = (
+        shot_asset_key("audio", "wav", shot.shot_id) if shot.dialogue.strip() else None
+    )
+    return item
+
+
+async def check_and_trigger_assembly(episode_id: str) -> None:
+    """检查整集画面与配音是否全部落盘，就绪后用 Redis 锁触发单次 FFmpeg 合片。"""
+    assert r is not None
+    if await r.hexists("episodes:completed", episode_id):
+        return
+    raw_manifest = await r.get(f"episode:{episode_id}:manifest")
+    if not raw_manifest:
+        return
+    try:
+        manifest = json.loads(raw_manifest)
+    except json.JSONDecodeError:
+        log.warning("剧集清单损坏，跳过合片: %s", episode_id)
+        return
+
+    ready_shots: list[dict[str, Any]] = []
+    for shot in manifest.get("shots") or []:
+        sid = shot.get("shot_id") or ""
+        visual_type = shot.get("visual_type") or "image"
+        # 优先使用注册时写入的键；若旧清单缺失，按同一套 shot_id 约定回推，绝不使用哈希键。
+        visual_key = shot.get("visual_key")
+        if not visual_key:
+            folder, ext = ASSET_SPEC["video" if visual_type == "video" else "image"]
+            try:
+                visual_key = shot_asset_key(folder, ext, sid)
+            except ValueError:
+                log.warning("剧集 %s 含非法 shot_id，跳过合片: %s", episode_id, sid)
+                return
+        if not await asyncio.to_thread(check_minio_exists, visual_key):
+            return
+
+        audio_key = shot.get("audio_key")
+        if audio_key is None and (shot.get("dialogue") or "").strip():
+            try:
+                audio_key = shot_asset_key("audio", "wav", sid)
+            except ValueError:
+                return
+        if audio_key and not await asyncio.to_thread(check_minio_exists, audio_key):
+            return
+
+        ready_shots.append({**shot, "visual_key": visual_key, "audio_key": audio_key})
+
+    if not ready_shots:
+        return
+
+    locked = await r.set(
+        f"episode:{episode_id}:assembling",
+        "1",
+        nx=True,
+        ex=settings["assembly_lock_ttl_sec"],
+    )
+    if not locked:
+        return
+    if await r.hexists("episodes:completed", episode_id):
+        await r.delete(f"episode:{episode_id}:assembling")
+        return
+
+    log.info(
+        "[Episode %s] 全部 %s 个分镜素材就绪，启动 FFmpeg 自动合片",
+        episode_id,
+        len(ready_shots),
+    )
+    _spawn(
+        asyncio.to_thread(
+            assemble_episode_task,
+            episode_id,
+            ready_shots,
+            manifest.get("bgm_url"),
+            float(manifest.get("bgm_volume", 0.15)),
+            minio_client,
+            settings["minio_bucket"],
+            settings["public_minio_url"],
+            settings["redis_url"],
+        ),
+        name=f"assemble-{episode_id}",
+    )
+
+
+async def _maybe_trigger_assembly(
+    episode_id: Optional[str], shot_id: Optional[str]
+) -> None:
+    assert r is not None
+    ids: set[str] = set()
+    if episode_id:
+        ids.add(episode_id)
+    safe = sanitize_shot_id(shot_id)
+    if safe:
+        members = await r.smembers(f"shot:{safe}:episodes")
+        ids.update(members)
+    for eid in ids:
+        _spawn(check_and_trigger_assembly(eid), name=f"check-assemble-{eid}")
+
+
 @app.get("/health")
 async def health():
     if r is None or minio_client is None:
@@ -419,7 +734,11 @@ async def health():
         pong = await r.ping()
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=503, detail=f"redis unavailable: {exc}") from exc
-    return {"status": "ok", "redis": bool(pong)}
+    return {
+        "status": "ok",
+        "redis": bool(pong),
+        "ffmpeg": bool(shutil.which("ffmpeg") and shutil.which("ffprobe")),
+    }
 
 
 @app.post("/v1/images/generations")
@@ -435,6 +754,7 @@ async def generate_image(
     if not req.force_regenerate:
         cached_url = await asyncio.to_thread(check_minio_exists, object_key)
         if cached_url:
+            await _maybe_trigger_assembly(req.episode_id, req.shot_id)
             return {"created": int(time.time()), "data": [{"url": cached_url, "cached": True}]}
 
     # n>1 时仍只生成一张：与草稿行为一致，避免静默改接口。见 README。
@@ -470,6 +790,7 @@ async def generate_video(
     if not req.force_regenerate:
         cached_url = await asyncio.to_thread(check_minio_exists, object_key)
         if cached_url:
+            await _maybe_trigger_assembly(req.episode_id, req.shot_id)
             return {
                 "task_id": "cached",
                 "status": "completed",
@@ -480,6 +801,129 @@ async def generate_video(
 
     task_id = await _enqueue("video", object_key, req.model_dump())
     return {"task_id": task_id, "status": "queued"}
+
+
+@app.post("/v1/audio/generations")
+async def generate_audio(
+    req: AudioGenRequest, authorization: Optional[str] = Header(None)
+):
+    verify_api_key(authorization)
+
+    fingerprint = f"{req.engine}|{req.character}|{req.text}|{req.ref_audio_url}|{req.ref_text}"
+    object_key = make_object_key("audio", "wav", req.shot_id, fingerprint)
+
+    if not req.force_regenerate:
+        cached_url = await asyncio.to_thread(check_minio_exists, object_key)
+        if cached_url:
+            await _maybe_trigger_assembly(req.episode_id, req.shot_id)
+            return {
+                "task_id": "cached",
+                "status": "completed",
+                "url": cached_url,
+                "result_url": cached_url,
+                "cached": True,
+            }
+
+    task_id = await _enqueue("audio", object_key, req.model_dump())
+    return {"task_id": task_id, "status": "queued"}
+
+
+@app.post("/v1/episodes/register")
+async def register_episode(
+    req: EpisodeRegisterRequest, authorization: Optional[str] = Header(None)
+):
+    verify_api_key(authorization)
+    assert r is not None
+
+    ep_key = f"episode:{req.episode_id}:manifest"
+    old_raw = await r.get(ep_key)
+    if old_raw:
+        try:
+            old = json.loads(old_raw)
+        except json.JSONDecodeError:
+            old = {}
+        for shot in old.get("shots") or []:
+            sid = sanitize_shot_id(shot.get("shot_id"))
+            if sid:
+                await r.srem(f"shot:{sid}:episodes", req.episode_id)
+
+    manifest = {
+        "episode_id": req.episode_id,
+        "bgm_url": req.bgm_url,
+        "bgm_volume": req.bgm_volume,
+        "shots": [_manifest_shot(shot) for shot in req.shots],
+        "registered_at": time.time(),
+    }
+    await r.set(ep_key, json.dumps(manifest, ensure_ascii=False))
+    for shot in manifest["shots"]:
+        await r.sadd(f"shot:{shot['shot_id']}:episodes", req.episode_id)
+
+    # 允许重新触发：清掉组装锁和旧成片标记。
+    await r.delete(f"episode:{req.episode_id}:assembling")
+    await r.hdel("episodes:completed", req.episode_id)
+    await r.hdel("episodes:failed", req.episode_id)
+
+    _spawn(
+        check_and_trigger_assembly(req.episode_id),
+        name=f"check-assemble-{req.episode_id}",
+    )
+    return {
+        "episode_id": req.episode_id,
+        "total_shots": len(req.shots),
+        "status": "registered",
+        "shots": [
+            {
+                "shot_id": s["shot_id"],
+                "visual_key": s["visual_key"],
+                "audio_key": s["audio_key"],
+            }
+            for s in manifest["shots"]
+        ],
+    }
+
+
+@app.get("/v1/episodes/{episode_id}")
+async def get_episode_status(
+    episode_id: str, authorization: Optional[str] = Header(None)
+):
+    verify_api_key(authorization)
+    assert r is not None
+    safe = sanitize_shot_id(episode_id)
+    if not safe:
+        raise HTTPException(status_code=404, detail="Episode not found")
+    raw = await r.get(f"episode:{safe}:manifest")
+    if not raw:
+        raise HTTPException(status_code=404, detail="Episode not found")
+    manifest = json.loads(raw)
+    result_url = await r.hget("episodes:completed", safe)
+    error = await r.hget("episodes:failed", safe)
+    assembling = await r.exists(f"episode:{safe}:assembling")
+    if result_url:
+        status = "completed"
+    elif error:
+        status = "failed"
+    elif assembling:
+        status = "assembling"
+    else:
+        status = "registered"
+    return {
+        "episode_id": safe,
+        "status": status,
+        "total_shots": len(manifest.get("shots") or []),
+        "result_url": result_url,
+        "error": error,
+        "bgm_url": manifest.get("bgm_url"),
+        "shots": [
+            {
+                "shot_id": s.get("shot_id"),
+                "visual_type": s.get("visual_type"),
+                "visual_key": s.get("visual_key"),
+                "audio_key": s.get("audio_key"),
+                "dialogue": s.get("dialogue"),
+            }
+            for s in manifest.get("shots") or []
+        ],
+    }
 
 
 @app.get("/v1/tasks/{task_id}")
@@ -566,7 +1010,15 @@ async def worker_complete(
     if len(content) > settings["max_upload_bytes"]:
         raise HTTPException(status_code=413, detail="Upload exceeds MAX_UPLOAD_BYTES")
 
-    content_type = "image/png" if task["task_type"] == "image" else "video/mp4"
+    content_type = CONTENT_TYPES.get(task["task_type"], "application/octet-stream")
+
+    if task["task_type"] == "audio":
+        try:
+            task["duration"] = await asyncio.to_thread(
+                probe_duration_bytes, content, ".wav"
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("任务 %s 测音频时长失败: %s", task_id, exc)
 
     def _put() -> None:
         assert minio_client is not None
@@ -587,7 +1039,15 @@ async def worker_complete(
     task["completed_at"] = time.time()
     await r.hset("tasks:data", task_id, json.dumps(task, ensure_ascii=False))
     await r.hdel("tasks:processing", task_id)
-    return {"status": "ok", "url": public_url}
+
+    ep_id = task.get("episode_id") or (task.get("params") or {}).get("episode_id")
+    shot_id = task.get("shot_id") or (task.get("params") or {}).get("shot_id")
+    await _maybe_trigger_assembly(ep_id, shot_id)
+
+    result: dict[str, Any] = {"status": "ok", "url": public_url}
+    if "duration" in task:
+        result["duration"] = task["duration"]
+    return result
 
 
 @app.post("/worker/fail/{task_id}")
