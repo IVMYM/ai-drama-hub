@@ -1,0 +1,12 @@
+# 海外 VPS 单域名 HTTPS 反代模板（Caddy 会自动申请并续期 Let's Encrypt 证书）
+# 用法：将 drama.example.com 改成你的域名（DNS A 记录指向 VPS 公网 IP），然后：
+#   sudo apt install -y caddy
+#   sudo cp Caddyfile.example /etc/caddy/Caddyfile && sudo systemctl reload caddy
+# 此时可把 .env 中的 PUBLIC_MINIO_URL 直接设为 https://drama.example.com/media
+
+drama.example.com {
+    request_body {
+        max_size 600MB
+    }
+    reverse_proxy 127.0.0.1:8000
+}

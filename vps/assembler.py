@@ -137,28 +137,30 @@ def _escape_force_style(style: str) -> str:
     return style.replace("\\", "\\\\").replace("'", "\\'")
 
 
-def _ken_burns_zoompan(motion: str, frames: int) -> str:
+def _ken_burns_zoompan(
+    motion: str, frames: int, width: int = WIDTH, height: int = HEIGHT
+) -> str:
     frames = max(1, frames)
     if motion == "zoom_out":
         zp = (
             "zoompan=z='max(1.2-0.0012*on,1.0)'"
             ":x='iw/2-(iw/zoom/2)'"
             ":y='ih/2-(ih/zoom/2)'"
-            f":d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS}"
+            f":d={frames}:s={width}x{height}:fps={FPS}"
         )
     elif motion == "pan_left":
         zp = (
             "zoompan=z='1.15'"
             f":x='(iw-iw/zoom)*(1-on/{frames})'"
             ":y='(ih-ih/zoom)/2'"
-            f":d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS}"
+            f":d={frames}:s={width}x{height}:fps={FPS}"
         )
     elif motion == "pan_right":
         zp = (
             "zoompan=z='1.15'"
             f":x='(iw-iw/zoom)*(on/{frames})'"
             ":y='(ih-ih/zoom)/2'"
-            f":d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS}"
+            f":d={frames}:s={width}x{height}:fps={FPS}"
         )
     else:
         # 默认 zoom_in（未知 motion 也回退到此，与草稿一致）
@@ -166,10 +168,11 @@ def _ken_burns_zoompan(motion: str, frames: int) -> str:
             "zoompan=z='min(zoom+0.0012,1.2)'"
             ":x='iw/2-(iw/zoom/2)'"
             ":y='ih/2-(ih/zoom/2)'"
-            f":d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS}"
+            f":d={frames}:s={width}x{height}:fps={FPS}"
         )
     # 先轻度放大再 zoompan，减轻像素抖动
-    return f"scale=2048:-1,{zp},format=yuv420p"
+    pre_scale = 2048 if width >= height else 1280
+    return f"scale={pre_scale}:-1,{zp},format=yuv420p"
 
 
 def build_ken_burns_clip(
@@ -178,11 +181,13 @@ def build_ken_burns_clip(
     duration: float,
     motion: str,
     out_path: Path,
+    width: int = WIDTH,
+    height: int = HEIGHT,
 ) -> None:
     """静态分镜图 -> 推拉运镜视频，严格对齐音频时长。"""
     duration = max(0.04, float(duration))
     frames = max(1, int(round(duration * FPS)))
-    vf = _ken_burns_zoompan(motion, frames)
+    vf = _ken_burns_zoompan(motion, frames, width=width, height=height)
 
     cmd = ["ffmpeg", "-y", "-i", str(img_path)]
     if audio_path is not None:
@@ -225,6 +230,8 @@ def build_video_clip(
     audio_path: Optional[Path],
     target_dur: float,
     out_path: Path,
+    width: int = WIDTH,
+    height: int = HEIGHT,
 ) -> None:
     """I2V 视频分镜：接近目标时长时变速，过长裁剪，过短则定格尾帧补齐。"""
     target_dur = max(0.04, float(target_dur))
@@ -234,8 +241,8 @@ def build_video_clip(
 
     ratio = src_dur / target_dur
     vf_parts = [
-        f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease",
-        f"pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2",
+        f"scale={width}:{height}:force_original_aspect_ratio=decrease",
+        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2",
     ]
 
     if SPEED_RATIO_MIN <= ratio <= SPEED_RATIO_MAX:
@@ -348,6 +355,8 @@ def assemble_episode_task(
     bucket: str,
     public_url: str,
     redis_url: str,
+    width: int = WIDTH,
+    height: int = HEIGHT,
 ) -> None:
     """下载整集素材、对齐、拼接、烧字幕、混 BGM，并上传 episodes/{id}_final.mp4。"""
     import redis as redis_sync
@@ -355,6 +364,9 @@ def assemble_episode_task(
     safe_ep = "".join(c for c in episode_id if c.isalnum() or c in ("-", "_"))
     if not safe_ep or safe_ep != episode_id:
         raise ValueError(f"非法 episode_id: {episode_id!r}")
+
+    width = max(16, int(width))
+    height = max(16, int(height))
 
     r_sync = redis_sync.from_url(redis_url, decode_responses=True)
     try:
@@ -382,7 +394,14 @@ def assemble_episode_task(
 
                 clip_out = work / f"clip_{idx:03d}.mp4"
                 if shot.get("visual_type") == "video":
-                    build_video_clip(visual_local, audio_local, target_dur, clip_out)
+                    build_video_clip(
+                        visual_local,
+                        audio_local,
+                        target_dur,
+                        clip_out,
+                        width=width,
+                        height=height,
+                    )
                 else:
                     build_ken_burns_clip(
                         visual_local,
@@ -390,6 +409,8 @@ def assemble_episode_task(
                         target_dur,
                         shot.get("motion") or "zoom_in",
                         clip_out,
+                        width=width,
+                        height=height,
                     )
                 clip_paths.append(clip_out)
 
@@ -428,10 +449,12 @@ def assemble_episode_task(
 
             final_mp4 = work / f"{safe_ep}_final.mp4"
             font_name = os.getenv("SUBTITLE_FONT", "").strip() or DEFAULT_FONT
+            font_size = 18 if height > width else 22
+            margin_v = 75 if height > width else 35
             sub_style = (
-                f"FontName={font_name},FontSize=22,"
+                f"FontName={font_name},FontSize={font_size},"
                 "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
-                "Outline=2,Alignment=2,MarginV=35"
+                f"Outline=2,Alignment=2,MarginV={margin_v}"
             )
 
             if srt_lines:
@@ -451,7 +474,12 @@ def assemble_episode_task(
                 if not re.match(r"^\.[A-Za-z0-9]{1,8}$", suffix):
                     suffix = ".mp3"
                 bgm_local = work / f"bgm{suffix}"
-                _download_bgm(bgm, bgm_local)
+                local_prefix = f"{public_url.rstrip('/')}/{bucket}/"
+                if bgm.startswith(local_prefix):
+                    bgm_key = bgm[len(local_prefix):].lstrip("/")
+                    minio_client.fget_object(bucket, bgm_key, str(bgm_local))
+                else:
+                    _download_bgm(bgm, bgm_local)
                 filter_complex = (
                     f"[0:v]{vf_sub}[v];"
                     f"[1:a]volume={volume}[bgm];"

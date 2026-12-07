@@ -1,3 +1,12 @@
+# 算力一键 Notebook
+
+本目录包含两套无公网隧道的主动拉单 Worker Notebook：
+
+- **[colab_studio_worker.ipynb](colab_studio_worker.ipynb)**（推荐 Google One Pro 用户）：挂载 `MyDrive/AI_Studio/` 2TB 模型仓，15~20 秒恢复 `comfyui_snapshot.tar` 预热快照，支持冷热分离加载 **Flux+PuLID**、**Wan 2.2 (14B/5B) I2V**、**Fish Speech (`:18080`)** 以及 `download_worker.py` 离线拉取模型进 Drive。详细教程见 [docs/COLAB_PRO_GUIDE.md](../docs/COLAB_PRO_GUIDE.md)。
+- **[kaggle_comfy_worker.ipynb](kaggle_comfy_worker.ipynb)**（Kaggle 免费 T4 x2）：把 ComfyUI 和 Flux.1-dev FP8 + PuLID 装到 `/tmp/ComfyUI`，连接 VPS 批量出图。
+
+---
+
 # Kaggle 一键出图 Notebook
 
 [kaggle_comfy_worker.ipynb](kaggle_comfy_worker.ipynb) 把 Gemini 分享里的三格启动脚本工程化：自动把 ComfyUI 和 Flux.1-dev FP8 + PuLID 装到临时盘，再复用仓库里的 `worker/comfy_worker.py` 连接你的 VPS。

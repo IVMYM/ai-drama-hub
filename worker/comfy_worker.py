@@ -81,12 +81,12 @@ if not CAPABILITIES:
     print("CAPABILITIES 只能包含 image 和/或 video，例如：image 或 video,image", file=sys.stderr)
     sys.exit(1)
 
-# json（默认）：加载 workflows/flux_image.json。
-# builtin-flux-pulid：使用分享稿中的 Kaggle 内置 Flux FP8 + 可选 PuLID 节点图，
-# 无需预先导出 JSON。仅用于 Kaggle 一键 Notebook。
+# json（默认）：加载 workflows/flux_image.json / wan_video.json。
+# builtin-flux-pulid：Kaggle 内置 Flux FP8 + 可选 PuLID 节点图。
+# builtin-auto：Colab Pro / 通用一键模式——优先使用导出的 JSON，缺失时自动回退到内置 Flux+PuLID / Wan2.2 节点图。
 WORKFLOW_MODE = os.getenv("WORKFLOW_MODE", "json").strip() or "json"
-if WORKFLOW_MODE not in {"json", "builtin-flux-pulid"}:
-    print("WORKFLOW_MODE 只能是 json 或 builtin-flux-pulid", file=sys.stderr)
+if WORKFLOW_MODE not in {"json", "builtin-flux-pulid", "builtin-auto"}:
+    print("WORKFLOW_MODE 只能是 json、builtin-flux-pulid 或 builtin-auto", file=sys.stderr)
     sys.exit(1)
 
 TLS_VERIFY = _env_bool("WORKER_TLS_VERIFY", True)
@@ -154,17 +154,17 @@ def _download_bytes(url: str) -> bytes:
 
 
 def inject_workflow(task: dict) -> dict:
-    """根据任务类型加载 ComfyUI API 格式工作流，并替换关键节点参数。
-
-    节点 ID 必须与导出的 workflow API JSON 一致；不要假设仓库里自带现成图。
-    """
+    """根据任务类型加载 ComfyUI API 格式工作流，并替换关键节点参数。"""
     params = task["params"]
-    if task["task_type"] == "image" and WORKFLOW_MODE == "builtin-flux-pulid":
-        from kaggle_flux_workflow import build_flux_workflow
-
-        return build_flux_workflow(task, _upload_image_to_comfy, _download_bytes)
-
     if task["task_type"] == "image":
+        use_builtin = WORKFLOW_MODE == "builtin-flux-pulid" or (
+            WORKFLOW_MODE == "builtin-auto" and not (WORKFLOWS_DIR / "flux_image.json").is_file()
+        )
+        if use_builtin:
+            from kaggle_flux_workflow import build_flux_workflow
+
+            return build_flux_workflow(task, _upload_image_to_comfy, _download_bytes)
+
         wf = _load_workflow("flux_image.json")
         _set_input(wf, FLUX_PROMPT_NODE, "text", params["prompt"], "flux_image.json")
         _set_input(
@@ -182,8 +182,8 @@ def inject_workflow(task: dict) -> dict:
         if ref_url and FLUX_REF_IMAGE_NODE:
             img_name = f"{task['task_id']}_ref.png"
             img_bytes = _download_bytes(ref_url)
-            _upload_image_to_comfy(img_name, img_bytes)
-            _set_input(wf, FLUX_REF_IMAGE_NODE, "image", img_name, "flux_image.json")
+            stored = _upload_image_to_comfy(img_name, img_bytes)
+            _set_input(wf, FLUX_REF_IMAGE_NODE, "image", stored, "flux_image.json")
         elif ref_url and not FLUX_REF_IMAGE_NODE:
             print(
                 f"[Worker] 任务带 ref_image_url，但未设置 FLUX_REF_IMAGE_NODE，锁脸图未注入",
@@ -192,10 +192,16 @@ def inject_workflow(task: dict) -> dict:
         return wf
 
     if task["task_type"] == "video":
+        use_builtin = WORKFLOW_MODE == "builtin-auto" and not (WORKFLOWS_DIR / "wan_video.json").is_file()
+        if use_builtin:
+            from colab_workflow_builder import build_wan22_i2v_workflow
+
+            return build_wan22_i2v_workflow(task, _upload_image_to_comfy, _download_bytes)
+
         wf = _load_workflow("wan_video.json")
         img_name = f"{task['task_id']}_init.png"
-        _upload_image_to_comfy(img_name, _download_bytes(params["image_url"]))
-        _set_input(wf, WAN_IMAGE_NODE, "image", img_name, "wan_video.json")
+        stored = _upload_image_to_comfy(img_name, _download_bytes(params["image_url"]))
+        _set_input(wf, WAN_IMAGE_NODE, "image", stored, "wan_video.json")
         _set_input(wf, WAN_PROMPT_NODE, "text", params.get("prompt", ""), "wan_video.json")
         if WAN_DURATION_NODE:
             _set_input(
@@ -288,15 +294,32 @@ def start_heartbeat(task_id: str, stop_event: threading.Event) -> None:
         stop_event.wait(30)
 
 
+def wait_for_comfyui(attempts: int = 60) -> None:
+    for idx in range(attempts):
+        try:
+            resp = httpx.get(f"http://{COMFY_HOST}/system_stats", timeout=2)
+            if resp.status_code == 200:
+                print(f"[Worker] 本机 ComfyUI ({COMFY_HOST}) 已就绪", flush=True)
+                return
+        except Exception:
+            pass
+        if idx == 0:
+            print(f"[Worker] 等待 ComfyUI ({COMFY_HOST}) 就绪...", flush=True)
+        time.sleep(2)
+    print(f"[Worker] 警告: ComfyUI ({COMFY_HOST}) 暂未响应，仍继续轮询等待", flush=True)
+
+
 def main_loop() -> None:
     print(f"[Worker {WORKER_ID}] 启动，监听能力: {CAPABILITIES}，网关: {VPS_URL}", flush=True)
     print(f"[Worker] 工作流模式: {WORKFLOW_MODE}，目录: {WORKFLOWS_DIR}", flush=True)
+    wait_for_comfyui()
+    pull_meta = {"comfy_host": COMFY_HOST, "workflow_mode": WORKFLOW_MODE}
     while True:
         try:
             resp = httpx.post(
                 f"{VPS_URL}/worker/pull",
                 headers=HEADERS,
-                json={"worker_id": WORKER_ID, "capabilities": CAPABILITIES},
+                json={"worker_id": WORKER_ID, "capabilities": CAPABILITIES, "meta": pull_meta},
                 timeout=25,
                 verify=TLS_VERIFY,
             )

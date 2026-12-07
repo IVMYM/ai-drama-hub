@@ -1,67 +1,83 @@
 # AI Drama Hub
 
-自建 AI 短剧控制面：VPS 上的 FastAPI 网关 + Redis 队列 + MinIO 对象存储，对接 Kaggle / 智算 / Colab 上的 ComfyUI 与配音 Worker。支持按 `shot_id`（或参数哈希）断点续传、Toonflow 兼容的生图 / 生视频接口、异步配音队列，以及整集素材就绪后的 FFmpeg 自动合片。
+自建 AI 短剧制作工坊与控制面：**海外 VPS（Web 短剧工坊 + FastAPI 网关 + Redis 队列 + MinIO 存储 + FFmpeg 自动合片 + `google-colab-cli` 多账号调度）** 对接 **Google One Pro（2TB Drive 统一模型仓 + Colab L4/A100/H100 算力）**、Kaggle 与智算节点。支持 LLM 剧本拆解分镜、角色定妆照/音色库、按 `shot_id` 断点续传、Toonflow 兼容接口、异步配音队列、首帧自动接续 Wan 2.2 图生视频，以及整集素材就绪后的 FFmpeg 自动合片。
 
-本仓库由 [AI短剧全栈自建工作流方案](https://share.gemini.google/TSH22MPmrENv) 及其闭环补充 [配音队列与自动合片](https://share.gemini.google/WHdU9QzG2ECQ)（发布于 2026-11-30）中的代码骨架工程化整理而来。VPS **只做调度、存储与 CPU 合片，不跑推理**。
+> 海外 VPS + Google One Pro 完整实战部署教程见 [docs/COLAB_PRO_GUIDE.md](docs/COLAB_PRO_GUIDE.md)。
 
 ## 架构
 
 ```
-Toonflow / curl / 自有脚本
-        │  HTTPS（仅 FastAPI）
+浏览器 (Web 短剧工坊 / 油猴入库) & Toonflow
+        │  HTTPS（单域名 Caddy 反代 :8000）
         ▼
-┌──────────────────────────────────────────┐
-│  通用 VPS（控制面，24h 在线）              │
-│  FastAPI 网关 :8000                      │
-│  Redis（内部网络，不对外）                 │
-│  MinIO（默认只绑 127.0.0.1，经 HTTPS 反代）│
-│  FFmpeg 合片（CPU，文泉驿黑体烧字幕）      │
-│  不跑任何 AI 推理                         │
-└──────────────┬───────────────────────────┘
-               │ Worker 主动 pull / heartbeat / complete
-     ┌─────────┼──────────────────┐
-     ▼         ▼                  ▼
-  智算卡      Kaggle             Colab
-  重型 I2V    批量分镜图          短测试 / 溢出
-  + 对口型    + 可选 TTS         不要跑长视频
+┌────────────────────────────────────────────────────────┐
+│  海外 VPS（控制面，24h 在线，不跑 AI 推理）               │
+│  - Web 短剧工坊前端 (/) + /media 流式媒体代理           │
+│  - FastAPI 网关 + LLM 剧本拆解 + 自动合片 (FFmpeg)       │
+│  - Redis（internal 内网）+ MinIO（回环绑定）             │
+│  - google-colab-cli 多账号池调度 (/data/colab_accounts) │
+└──────────────┬─────────────────────────────────────────┘
+               │ Worker 主动 HTTPS pull（零公网隧道）
+     ┌─────────┼───────────────────────┐
+     ▼         ▼                       ▼
+  Colab Pro   Kaggle / 免费 Colab     免费 Colab / 智算
+  L4/A100     Flux+PuLID 出图         离线下载到 Drive
+  Wan2.2 I2V  + 可选 Fish Speech      (aria2c 16线程)
+     └─────────┴───────────────────────┘
+               │ 共享统一模型仓 + 15s 预热快照
+               ▼
+  Google Drive: MyDrive/AI_Studio/
 ```
 
-| 算力节点 | 角色 | 承担任务 | 避坑 |
+| 算力 / 存储 | 角色 | 承担任务 | 避坑 |
 | --- | --- | --- | --- |
-| 通用 VPS | 大脑 + 仓库 + 合片 | 网关、队列、对象存储、FFmpeg 对齐合片 | 不跑推理 |
-| 智算 | 重型渲染主力 | Wan I2V、LatentSync / MuseTalk 对口型 | 攒够分镜再集中开机 |
-| Kaggle | 免费出图厂 | Flux 分镜图、可选 CosyVoice / Fish Speech | 单镜立刻回传，防 12 小时重置丢文件 |
-| Colab | 弹性补位 | 调 LoRA、测工作流、高峰帮出图或配音 | 严禁长耗时视频 |
-| 外部 LLM API | 编剧 / 分镜 | DeepSeek、Qwen、Claude 出分镜 JSON | 别用自己的 GPU 跑文本模型 |
+| 海外 VPS | 大脑 + Web 工坊 + 合片 | Web 控制台、网关、队列、对象存储、FFmpeg 对齐合片、Colab CLI 调度 | 不跑推理，必须配 HTTPS 反代 |
+| Google One Pro | 2TB 模型仓 + 重型算力 | 统一 `MyDrive/AI_Studio/` 存储；L4/A100 跑 Wan 2.2 I2V + 15s 快照秒开 | 不用时及时在控制台停实例省 CCUs |
+| 免费 Colab / Kaggle | 免费出图 / 下载厂 | Flux+PuLID 分镜图、Fish Speech 配音、`download_worker` 离线拉模型 | Colab 跑 Fish Speech 避开 `:8080` 改用 `:18080` |
+| 外部 LLM API | 编剧 / 分镜 | DeepSeek、Qwen、OpenAI 兼容接口出分镜 JSON | 别用自己的 GPU 跑文本模型 |
 
 ## 目录
 
 ```
 ai-drama-hub/
 ├── docker-compose.yml
+├── Caddyfile.example               # 海外 VPS 单域名自动 HTTPS 反代模板
 ├── .env.example
 ├── .gitignore
 ├── README.md
+├── docs/
+│   └── COLAB_PRO_GUIDE.md          # 海外 VPS + Google One Pro 整合实战指南
 ├── notebooks/
 │   ├── README.md
+│   ├── colab_studio_worker.ipynb   # Google One Pro Colab 一键算力节点（Drive+快照+Wan2.2+Flux）
 │   └── kaggle_comfy_worker.ipynb   # Kaggle T4 一键安装 + 挂 Worker
+├── scripts/
+│   ├── init_drive_structure.py     # 初始化 MyDrive/AI_Studio/ 目录规范
+│   ├── colab_snapshot.py           # comfyui_snapshot.tar 15秒秒开与冷热分离装载
+│   └── civitai_to_drive.user.js    # Civitai 油猴脚本一键离线入库 Drive
 ├── vps/
-│   ├── Dockerfile                  # 含 ffmpeg 与文泉驿黑体
+│   ├── Dockerfile                  # Python 3.12 + ffmpeg + 文泉驿黑体 + google-colab-cli
 │   ├── requirements.txt
-│   ├── main.py
-│   └── assembler.py                # 音画锚定合片引擎
+│   ├── main.py                     # 网关 + /media 代理 + Worker 注册表 + 自动接续 I2V
+│   ├── runtime.py                  # 共享运行时注册表
+│   ├── studio.py                   # Web 短剧工坊 API（LLM 分镜/角色库/批量派单）
+│   ├── colab_manager.py            # google-colab-cli 多账号调度 + Drive 离线下载管理
+│   ├── assembler.py                # 音画锚定合片引擎（支持 16:9 / 9:16 竖屏）
+│   └── static/                     # 内置 Web 短剧制作工坊前端
 └── worker/
     ├── README.md
     ├── requirements.txt
     ├── .env.example
-    ├── comfy_worker.py
+    ├── comfy_worker.py             # 支持 json / builtin-flux-pulid / builtin-auto
+    ├── colab_workflow_builder.py   # 内置 Wan 2.2 14B/5B I2V 节点图构建器
+    ├── download_worker.py          # aria2c 16线程 Drive 离线下载 Worker
     ├── tts_worker.py               # Fish Speech / CosyVoice2
-    ├── kaggle_flux_workflow.py     # 仅 Kaggle 内置 Flux+PuLID 节点图
+    ├── kaggle_flux_workflow.py     # Kaggle 内置 Flux+PuLID 节点图
     └── workflows/
-        └── README.md               # flux_image.json / wan_video.json 需自行导出
+        └── README.md               # 自定义工作流 JSON 导出说明
 ```
 
-非 Kaggle 环境的工作流 JSON 不在仓库里。请按 `worker/workflows/README.md` 从 ComfyUI 导出 API Format，不要用手写节点图凑数。Kaggle 一键 Notebook 是例外：它使用分享稿里针对 `/tmp` 临时盘模型的内置 Flux FP8 + PuLID 图（`WORKFLOW_MODE=builtin-flux-pulid`）。
+常规自定义环境的工作流 JSON 可从 ComfyUI 导出 API Format 放入 `worker/workflows/` 或 Google Drive `MyDrive/AI_Studio/workflows/`；而 Kaggle Notebook（`WORKFLOW_MODE=builtin-flux-pulid`）与 Colab Pro Notebook（`WORKFLOW_MODE=builtin-auto`）内置了开箱即用的 Flux+PuLID 与 Wan 2.2 节点图。
 
 ## 配置
 
@@ -73,18 +89,18 @@ ai-drama-hub/
    #   API_KEY=$(openssl rand -hex 24)
    #   WORKER_TOKEN=$(openssl rand -hex 24)
    #   MINIO_ACCESS_KEY 至少 3 位，MINIO_SECRET_KEY 至少 8 位
-   #   PUBLIC_MINIO_URL 指向 Nginx/Caddy 的 HTTPS 地址
+   #   PUBLIC_MINIO_URL 单域名模式可填 https://你的网关域名/media（或独立 MinIO 反代地址）
    ```
 
 2. 占位符（以 `replace-me` 开头）以及原分享稿里的示例口令会被网关拒绝启动，必须改掉。
-3. 将网关端口（默认 `8000`）套上 HTTPS 反代后，供 Toonflow 和 Worker 访问。这是唯一需要打到公网（或 Tailscale / frp）的端口。
-4. MinIO 的 `9000` / `9001` **默认绑定 127.0.0.1**。请用 Nginx 或 Caddy 反代到 `PUBLIC_MINIO_URL`，不要把对象存储端口直接暴露在公网上。若 `MINIO_PUBLIC_READ=true`（默认），桶内对象可被持有 URL 的人读取，只放成品，不要放未授权素材。
+3. 将网关端口（默认 `8000`）套上 HTTPS 反代（可用 [Caddyfile.example](Caddyfile.example)），供 Web 工坊、Toonflow 和 Worker 访问。这是唯一需要打到公网（或 Tailscale / frp）的端口。
+4. MinIO 的 `9000` / `9001` **默认绑定 127.0.0.1**。你可以单独反代，或直接将 `PUBLIC_MINIO_URL` 指向 `https://你的网关域名/media` 由 FastAPI 安全流式转发（支持 HTTP Range 视频拖动）。若 `MINIO_PUBLIC_READ=true`（默认），桶内对象可被持有 URL 的人读取，只放成品，不要放未授权素材。
 5. Redis 不映射到宿主机，只出现在 compose 的 `internal` 网络中。
-6. 网关镜像会安装 `ffmpeg`、`ffprobe` 和文泉驿黑体（`fonts-wqy-zenhei`）。请用仓库中的 `vps/Dockerfile` 构建，不要只用裸 Python 镜像，否则测音频时长和自动合片会失败。可用可选变量 `ASSEMBLY_LOCK_TTL_SEC`、`FFMPEG_TIMEOUT_SEC`、`SUBTITLE_FONT` 微调合片行为。
+6. 网关镜像基于 Python 3.12 构建，预装 `ffmpeg`、`ffprobe`、文泉驿黑体（`fonts-wqy-zenhei`）与 `google-colab-cli`。请用仓库中的 `vps/Dockerfile` 构建。可用可选变量 `ASSEMBLY_LOCK_TTL_SEC`、`FFMPEG_TIMEOUT_SEC`、`SUBTITLE_FONT` 微调合片行为。
 
 ## 启动控制面
 
-在 VPS 上：
+在海外 VPS 上：
 
 ```bash
 docker compose up -d --build
@@ -92,7 +108,7 @@ docker compose ps
 curl -s http://127.0.0.1:8000/health
 ```
 
-健康检查里的 `ffmpeg` 应为 `true`。把 `https://你的网关域名` 配到 Worker 的 `VPS_URL`。Kaggle、Colab、内网智算若访问不到公网 VPS，可用 Tailscale 或 frp，仍然只暴露网关端口。
+健康检查里的 `ffmpeg` 与 `colab_cli` 应为 `true`。浏览器访问 `https://你的网关域名/` 输入 `API_KEY` 即可进入 Web 短剧制作工坊；把 `https://你的网关域名` 配到 Worker 的 `VPS_URL`。Kaggle、Colab、内网智算若访问不到公网 VPS，可用 Tailscale 或 frp，仍然只暴露网关端口。
 
 ## 启动 Worker
 

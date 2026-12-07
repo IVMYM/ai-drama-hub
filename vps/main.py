@@ -18,16 +18,22 @@ import shutil
 import time
 import uuid
 from contextlib import asynccontextmanager, suppress
+from pathlib import Path
 from typing import Any, Optional
 
 import redis.asyncio as aioredis
-from fastapi import FastAPI, File, Header, HTTPException, UploadFile
+from fastapi import FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from minio import Minio
 from minio.error import S3Error
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from assembler import assemble_episode_task, probe_duration_bytes
+from colab_manager import colab_router, models_router
+from runtime import runtime
+from studio import router as studio_router
 
 logging.basicConfig(
     level=logging.INFO,
@@ -48,9 +54,10 @@ CONTENT_TYPES = {
     "image": "image/png",
     "video": "video/mp4",
     "audio": "audio/wav",
+    "download": "application/json",
 }
 
-TASK_PREFIXES = {"image": "img", "video": "vid", "audio": "aud"}
+TASK_PREFIXES = {"image": "img", "video": "vid", "audio": "aud", "download": "dl"}
 
 # 对象键目录与扩展名。合片屏障必须与入队/回传使用同一套约定：
 #   传了可用 shot_id  → images/{shot_id}.png / videos/{shot_id}.mp4 / audio/{shot_id}.wav
@@ -287,6 +294,22 @@ if _cors:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+app.include_router(studio_router)
+app.include_router(colab_router)
+app.include_router(models_router)
+
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
+if _STATIC_DIR.is_dir():
+    app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
+
+
+@app.get("/", include_in_schema=False)
+async def studio_index():
+    index_file = _STATIC_DIR / "index.html"
+    if index_file.is_file():
+        return FileResponse(str(index_file))
+    return {"service": "AI Drama Hub Gateway", "docs": "/docs"}
 
 
 def sanitize_shot_id(shot_id: Optional[str]) -> Optional[str]:
@@ -568,6 +591,7 @@ class EpisodeRegisterRequest(BaseModel):
 class WorkerPullRequest(BaseModel):
     worker_id: str = Field(..., min_length=1, max_length=128)
     capabilities: list[str] = Field(default_factory=lambda: ["image"])
+    meta: Optional[dict[str, Any]] = None
 
     @field_validator("worker_id")
     @classmethod
@@ -583,10 +607,10 @@ class WorkerPullRequest(BaseModel):
         allowed = []
         for item in value:
             cap = item.strip().lower()
-            if cap in {"image", "video", "audio"} and cap not in allowed:
+            if cap in {"image", "video", "audio", "download"} and cap not in allowed:
                 allowed.append(cap)
         if not allowed:
-            raise ValueError("capabilities 只能是 image、video 和/或 audio")
+            raise ValueError("capabilities 只能是 image、video、audio 和/或 download")
         return allowed
 
 
@@ -690,10 +714,14 @@ async def check_and_trigger_assembly(episode_id: str) -> None:
         await r.delete(f"episode:{episode_id}:assembling")
         return
 
+    width = int(manifest.get("width") or 1280)
+    height = int(manifest.get("height") or 720)
     log.info(
-        "[Episode %s] 全部 %s 个分镜素材就绪，启动 FFmpeg 自动合片",
+        "[Episode %s] 全部 %s 个分镜素材就绪，启动 FFmpeg 自动合片 (%sx%s)",
         episode_id,
         len(ready_shots),
+        width,
+        height,
     )
     _spawn(
         asyncio.to_thread(
@@ -706,6 +734,8 @@ async def check_and_trigger_assembly(episode_id: str) -> None:
             settings["minio_bucket"],
             settings["public_minio_url"],
             settings["redis_url"],
+            width,
+            height,
         ),
         name=f"assemble-{episode_id}",
     )
@@ -738,7 +768,75 @@ async def health():
         "status": "ok",
         "redis": bool(pong),
         "ffmpeg": bool(shutil.which("ffmpeg") and shutil.which("ffprobe")),
+        "colab_cli": bool(shutil.which(os.getenv("COLAB_CLI_BIN", "colab") or "colab")),
     }
+
+
+@app.get("/media/{bucket_name}/{object_key:path}")
+async def proxy_media(
+    bucket_name: str,
+    object_key: str,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+):
+    """单域名模式下的 MinIO 媒体流转发（支持 Range 拖动），无需单独暴露 MinIO 端口。"""
+    if minio_client is None or not settings:
+        raise HTTPException(status_code=503, detail="storage not ready")
+    if bucket_name != settings["minio_bucket"]:
+        raise HTTPException(status_code=404, detail="Bucket not found")
+    clean_key = object_key.lstrip("/")
+    if not clean_key or ".." in clean_key.split("/"):
+        raise HTTPException(status_code=400, detail="Invalid object key")
+    if not settings.get("minio_public_read", True):
+        verify_api_key(authorization)
+
+    try:
+        stat = await asyncio.to_thread(minio_client.stat_object, bucket_name, clean_key)
+    except S3Error as exc:
+        if exc.code in {"NoSuchKey", "NoSuchObject", "NoSuchBucket"}:
+            raise HTTPException(status_code=404, detail="Object not found") from exc
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    size = int(stat.size or 0)
+    content_type = stat.content_type or "application/octet-stream"
+    range_header = request.headers.get("range")
+    offset = 0
+    length = size
+    status_code = 200
+    headers: dict[str, str] = {"Accept-Ranges": "bytes"}
+
+    if range_header and range_header.startswith("bytes=") and size > 0:
+        spec = range_header[6:].split(",", 1)[0].strip()
+        start_s, _, end_s = spec.partition("-")
+        try:
+            if start_s == "":
+                suffix = int(end_s)
+                offset = max(0, size - suffix)
+                length = size - offset
+            else:
+                offset = int(start_s)
+                end_pos = int(end_s) if end_s else size - 1
+                end_pos = min(end_pos, size - 1)
+                if offset < 0 or offset >= size or end_pos < offset:
+                    raise HTTPException(status_code=416, detail="Range Not Satisfiable")
+                length = end_pos - offset + 1
+            status_code = 206
+            headers["Content-Range"] = f"bytes {offset}-{offset + length - 1}/{size}"
+        except ValueError as exc:
+            raise HTTPException(status_code=416, detail="Invalid Range") from exc
+
+    headers["Content-Length"] = str(length)
+
+    def _stream():
+        obj = minio_client.get_object(bucket_name, clean_key, offset=offset, length=length)
+        try:
+            for chunk in obj.stream(64 * 1024):
+                yield chunk
+        finally:
+            obj.close()
+            obj.release_conn()
+
+    return StreamingResponse(_stream(), status_code=status_code, media_type=content_type, headers=headers)
 
 
 @app.post("/v1/images/generations")
@@ -938,6 +1036,39 @@ async def get_task_status(
     return json.loads(raw)
 
 
+async def _touch_worker(
+    worker_id: Optional[str],
+    *,
+    capabilities: Optional[list[str]] = None,
+    status: Optional[str] = None,
+    current_task_id: Optional[str] = None,
+    clear_task: bool = False,
+    meta: Optional[dict[str, Any]] = None,
+) -> None:
+    if not worker_id or r is None:
+        return
+    prev: dict[str, Any] = {}
+    raw = await r.hget("workers:registry", worker_id)
+    if raw:
+        try:
+            prev = json.loads(raw)
+        except json.JSONDecodeError:
+            prev = {}
+    prev["worker_id"] = worker_id
+    prev["last_seen"] = time.time()
+    if capabilities is not None:
+        prev["capabilities"] = capabilities
+    if status is not None:
+        prev["status"] = status
+    if clear_task:
+        prev["current_task_id"] = None
+    elif current_task_id is not None:
+        prev["current_task_id"] = current_task_id
+    if meta:
+        prev["meta"] = meta
+    await r.hset("workers:registry", worker_id, json.dumps(prev, ensure_ascii=False))
+
+
 @app.post("/worker/pull")
 async def worker_pull(
     req: WorkerPullRequest, x_worker_token: Optional[str] = Header(None)
@@ -945,9 +1076,18 @@ async def worker_pull(
     verify_worker(x_worker_token)
     assert r is not None
 
+    await _touch_worker(
+        req.worker_id,
+        capabilities=req.capabilities,
+        status="idle",
+        clear_task=True,
+        meta=req.meta,
+    )
+
     queues = [f"queue:{cap}" for cap in req.capabilities]
     popped = await r.blpop(queues, timeout=15)
     if not popped:
+        await _touch_worker(req.worker_id, status="idle", clear_task=True)
         return {"task": None}
 
     _, task_id = popped
@@ -968,24 +1108,71 @@ async def worker_pull(
         task_id,
         json.dumps({"worker_id": req.worker_id, "last_heartbeat": time.time()}),
     )
+    await _touch_worker(
+        req.worker_id,
+        capabilities=req.capabilities,
+        status="busy",
+        current_task_id=task_id,
+        meta=req.meta,
+    )
     return {"task": task}
 
 
 @app.post("/worker/heartbeat/{task_id}")
 async def worker_heartbeat(
-    task_id: str, x_worker_token: Optional[str] = Header(None)
+    task_id: str,
+    x_worker_token: Optional[str] = Header(None),
+    x_worker_id: Optional[str] = Header(None, alias="X-Worker-Id"),
 ):
     verify_worker(x_worker_token)
     assert r is not None
     raw = await r.hget("tasks:processing", task_id)
+    wid = (x_worker_id or "").strip() or None
     if raw:
         try:
             meta = json.loads(raw)
         except json.JSONDecodeError:
             meta = {}
         meta["last_heartbeat"] = time.time()
+        wid = wid or meta.get("worker_id")
         await r.hset("tasks:processing", task_id, json.dumps(meta))
+    if wid:
+        await _touch_worker(wid, status="busy", current_task_id=task_id)
     return {"ok": True}
+
+
+async def _maybe_chain_auto_i2v(shot_id: Optional[str], image_url: str) -> Optional[str]:
+    if not shot_id or r is None:
+        return None
+    safe = sanitize_shot_id(shot_id)
+    if not safe:
+        return None
+    trigger_key = f"shot:{safe}:auto_i2v"
+    raw = await r.get(trigger_key)
+    if not raw:
+        return None
+    await r.delete(trigger_key)
+    try:
+        cfg = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    vid_key = shot_asset_key("videos", "mp4", safe)
+    if not cfg.get("force_regenerate"):
+        existing = await asyncio.to_thread(check_minio_exists, vid_key)
+        if existing:
+            return None
+    vid_params = {
+        "image_url": image_url,
+        "prompt": cfg.get("prompt") or "",
+        "model": cfg.get("model") or "wan2.2-i2v",
+        "duration_sec": int(cfg.get("duration_sec") or 5),
+        "shot_id": safe,
+        "episode_id": cfg.get("episode_id"),
+        "force_regenerate": bool(cfg.get("force_regenerate", False)),
+    }
+    vid_task_id = await _enqueue("video", vid_key, vid_params)
+    log.info("[Auto-I2V] 首帧 %s 已落盘，自动入队视频任务 %s", safe, vid_task_id)
+    return vid_task_id
 
 
 @app.post("/worker/complete/{task_id}")
@@ -1039,15 +1226,49 @@ async def worker_complete(
     task["completed_at"] = time.time()
     await r.hset("tasks:data", task_id, json.dumps(task, ensure_ascii=False))
     await r.hdel("tasks:processing", task_id)
+    await _touch_worker(x_worker_id or task.get("worker_id"), status="idle", clear_task=True)
 
     ep_id = task.get("episode_id") or (task.get("params") or {}).get("episode_id")
     shot_id = task.get("shot_id") or (task.get("params") or {}).get("shot_id")
+    chained_video_task = None
+    if task["task_type"] == "image" and shot_id:
+        chained_video_task = await _maybe_chain_auto_i2v(shot_id, public_url)
     await _maybe_trigger_assembly(ep_id, shot_id)
 
     result: dict[str, Any] = {"status": "ok", "url": public_url}
     if "duration" in task:
         result["duration"] = task["duration"]
+    if chained_video_task:
+        result["chained_video_task_id"] = chained_video_task
     return result
+
+
+@app.post("/worker/complete_json/{task_id}")
+async def worker_complete_json(
+    task_id: str,
+    payload: dict[str, Any],
+    x_worker_token: Optional[str] = Header(None),
+    x_worker_id: Optional[str] = Header(None, alias="X-Worker-Id"),
+):
+    """用于无需上传大文件到 VPS 的任务（例如 Colab 离线拉取模型直存 Google Drive）。"""
+    verify_worker(x_worker_token)
+    assert r is not None
+    raw = await r.hget("tasks:data", task_id)
+    if not raw:
+        raise HTTPException(status_code=404, detail="Task not found")
+    task = json.loads(raw)
+    _reject_stale_worker(task, x_worker_id)
+
+    result_path = str(payload.get("drive_path") or task.get("object_key") or "")
+    task["status"] = "completed"
+    task["result_url"] = result_path
+    task["url"] = result_path
+    task["meta"] = payload
+    task["completed_at"] = time.time()
+    await r.hset("tasks:data", task_id, json.dumps(task, ensure_ascii=False))
+    await r.hdel("tasks:processing", task_id)
+    await _touch_worker(x_worker_id or task.get("worker_id"), status="idle", clear_task=True)
+    return {"status": "ok", "drive_path": result_path}
 
 
 @app.post("/worker/fail/{task_id}")
@@ -1062,11 +1283,34 @@ async def worker_fail(
     if len(error) > 4000:
         error = error[:4000]
     raw = await r.hget("tasks:data", task_id)
+    wid = x_worker_id
     if raw:
         task = json.loads(raw)
         _reject_stale_worker(task, x_worker_id)
+        wid = wid or task.get("worker_id")
         task["status"] = "failed"
         task["error"] = error
         await r.hset("tasks:data", task_id, json.dumps(task, ensure_ascii=False))
     await r.hdel("tasks:processing", task_id)
+    await _touch_worker(wid, status="idle", clear_task=True)
     return {"status": "recorded"}
+
+
+def _register_runtime() -> None:
+    runtime.get_redis = lambda: r
+    runtime.get_minio = lambda: minio_client
+    runtime.get_settings = lambda: settings
+    runtime.verify_api_key = verify_api_key
+    runtime.verify_worker = verify_worker
+    runtime.enqueue = _enqueue
+    runtime.check_minio_exists = check_minio_exists
+    runtime.public_url = _public_url
+    runtime.sanitize_shot_id = sanitize_shot_id
+    runtime.require_safe_id = require_safe_id
+    runtime.make_object_key = make_object_key
+    runtime.shot_asset_key = shot_asset_key
+    runtime.check_and_trigger_assembly = check_and_trigger_assembly
+    runtime.maybe_trigger_assembly = _maybe_trigger_assembly
+
+
+_register_runtime()

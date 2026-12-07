@@ -1,0 +1,612 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AI Drama Hub · 短剧制作工坊</title>
+  <meta name="description" content="海外 VPS 控制面 + Google One Pro Drive/Colab 算力集成的 AI 短剧制作工坊" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- Auth Lock Gate -->
+  <div id="authOverlay" class="auth-overlay hidden">
+    <div class="auth-card">
+      <h1>AI Drama Hub 工坊鉴权</h1>
+      <p>请输入 VPS 网关的 <span class="mono">API_KEY</span>（与 <span class="mono">.env</span> 一致）以解锁短剧制作台与算力调度。</p>
+      <div class="field">
+        <label for="apiKeyInput">API Key</label>
+        <input id="apiKeyInput" type="password" placeholder="粘贴 API_KEY..." autocomplete="current-password" />
+      </div>
+      <div id="authError" class="badge err hidden" style="margin-bottom:12px;"></div>
+      <div class="btn-row">
+        <button id="authSubmitBtn" class="btn btn-primary" style="width:100%;">验证并进入工坊</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Top Navigation -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">AD</div>
+      <div class="brand-title">AI Drama Hub · 短剧工坊</div>
+    </div>
+
+    <nav class="nav-tabs" aria-label="主导航">
+      <button class="nav-tab active" data-tab="studio">短剧工坊</button>
+      <button class="nav-tab" data-tab="characters">角色与音色</button>
+      <button class="nav-tab" data-tab="models">Drive 模型仓</button>
+      <button class="nav-tab" data-tab="compute">Colab 算力池</button>
+      <button class="nav-tab" data-tab="settings">系统设置</button>
+    </nav>
+
+    <div class="topbar-meta">
+      <div class="status-pill" title="在线 Worker 与队列概况">
+        <span id="topHealthDot" class="dot"></span>
+        <span id="topStatusText" class="mono">连接中...</span>
+      </div>
+      <button id="refreshAllBtn" class="btn btn-sm">刷新</button>
+      <button id="logoutBtn" class="btn btn-sm">锁屏</button>
+    </div>
+  </header>
+
+  <main class="main-shell">
+    <!-- Tab 1: Drama Studio -->
+    <section id="tab-studio" class="tab-panel">
+      <div class="page-header">
+        <div>
+          <h1>短剧分镜工坊</h1>
+          <p class="page-subtitle">剧本拆解分镜 · Flux+PuLID 锁脸出图 · Wan2.2 图生视频 · Fish Speech/CosyVoice2 配音 · FFmpeg 自动合片</p>
+        </div>
+        <div class="btn-row">
+          <button id="toggleLlmDrawerBtn" class="btn btn-primary">AI 剧本拆解分镜</button>
+          <button id="newEpisodeBtn" class="btn">+ 新建分集</button>
+        </div>
+      </div>
+
+      <!-- AI Script to Storyboard Drawer -->
+      <div id="llmDrawer" class="panel hidden" style="margin-bottom:18px;">
+        <div class="panel-title">
+          <span>AI 剧本拆解为可执行分镜（LLM）</span>
+          <button id="closeLlmDrawerBtn" class="btn btn-sm">收起</button>
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label for="llmEpId">分集 ID（仅字母数字_-）</label>
+            <input id="llmEpId" type="text" value="ep01" />
+          </div>
+          <div class="field">
+            <label for="llmEpTitle">分集标题</label>
+            <input id="llmEpTitle" type="text" value="第一集：雨夜重逢" />
+          </div>
+          <div class="field">
+            <label for="llmAspect">画面比例</label>
+            <select id="llmAspect">
+              <option value="9:16" selected>9:16 竖屏短剧 (720×1280)</option>
+              <option value="16:9">16:9 横屏影视 (1280×720)</option>
+              <option value="1:1">1:1 方形 (1024×1024)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="llmShotCount">目标分镜数</label>
+            <input id="llmShotCount" type="number" min="1" max="60" value="6" />
+          </div>
+        </div>
+        <div class="field">
+          <label for="llmStyle">视觉风格预设</label>
+          <input id="llmStyle" type="text" value="电影质感写实短剧，霓虹雨夜，35mm浅景深，戏剧光影" />
+        </div>
+        <div class="field">
+          <label for="llmScriptText">剧本 / 小说原文</label>
+          <textarea id="llmScriptText" rows="5" placeholder="粘贴小说或剧本段落，例如：&#10;霓虹闪烁的雨夜街头，林晚撑着黑伞停在巷口。&#10;对面阴影里走出顾沉，西装肩头已经湿透。&#10;林晚冷冷开口：“你迟到了整整四分钟。”"></textarea>
+        </div>
+        <div class="btn-row">
+          <button id="runLlmStoryboardBtn" class="btn btn-primary">生成分镜并载入编辑区</button>
+          <span id="llmStatusHint" class="mono" style="color:var(--text-secondary);"></span>
+        </div>
+      </div>
+
+      <div class="split-layout">
+        <!-- Episode List -->
+        <aside class="panel">
+          <div class="panel-title">
+            <span>分集列表</span>
+            <span id="episodeCountBadge" class="badge">0</span>
+          </div>
+          <div id="episodeList" class="sidebar-list"></div>
+        </aside>
+
+        <!-- Episode Workspace -->
+        <div>
+          <div id="emptyEpisodeHint" class="panel">
+            <p style="margin:0;color:var(--text-secondary);">请从左侧选择分集，或点击右上角「AI 剧本拆解分镜」 / 「+ 新建分集」开始创作。</p>
+          </div>
+
+          <div id="episodeEditor" class="hidden">
+            <!-- Final Cut Banner -->
+            <div id="finalCutBanner" class="final-banner">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+                <div>
+                  <span style="font-weight:600;">整集合片状态：</span>
+                  <span id="assemblyBadge" class="badge">draft</span>
+                  <span id="assemblyErrorText" class="mono" style="color:var(--err);margin-left:8px;"></span>
+                </div>
+                <div class="btn-row">
+                  <a id="finalDownloadLink" class="btn btn-sm btn-primary hidden" target="_blank" rel="noopener">下载成片 MP4</a>
+                  <button id="triggerAssembleBtn" class="btn btn-sm">触发 / 重试 FFmpeg 合片</button>
+                </div>
+              </div>
+              <video id="finalVideoPlayer" class="final-video hidden" controls playsinline></video>
+            </div>
+
+            <!-- Episode Settings & Batch Dispatch -->
+            <div class="panel" style="margin-bottom:16px;">
+              <div class="panel-title">
+                <span>分集参数与批量生产</span>
+                <button id="deleteEpisodeBtn" class="btn btn-sm btn-danger">删除分集</button>
+              </div>
+              <div class="form-grid">
+                <div class="field">
+                  <label for="epIdInput">Episode ID</label>
+                  <input id="epIdInput" type="text" readonly />
+                </div>
+                <div class="field">
+                  <label for="epTitleInput">标题</label>
+                  <input id="epTitleInput" type="text" />
+                </div>
+                <div class="field">
+                  <label for="epAspectInput">画幅比例</label>
+                  <select id="epAspectInput">
+                    <option value="9:16">9:16 竖屏 (720×1280)</option>
+                    <option value="16:9">16:9 横屏 (1280×720)</option>
+                    <option value="1:1">1:1 方形 (1024×1024)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="epBgmVolInput">BGM 音量 (0~1)</label>
+                  <input id="epBgmVolInput" type="number" step="0.02" min="0" max="1" value="0.15" />
+                </div>
+              </div>
+              <div class="form-grid">
+                <div class="field">
+                  <label for="epStyleInput">全集统一视觉风格</label>
+                  <input id="epStyleInput" type="text" />
+                </div>
+                <div class="field">
+                  <label for="epBgmUrlInput">BGM 音频 URL（或直接上传）</label>
+                  <div style="display:flex;gap:6px;">
+                    <input id="epBgmUrlInput" type="url" placeholder="https://..." />
+                    <label class="btn btn-sm" style="margin:0;cursor:pointer;">
+                      上传BGM
+                      <input id="bgmFileInput" type="file" accept=".mp3,.wav,.flac,.ogg,.m4a" class="hidden" />
+                    </label>
+                  </div>
+                </div>
+              </div>
+              <div class="btn-row" style="margin-top:4px;">
+                <button id="saveEpisodeBtn" class="btn">保存分集草稿</button>
+                <button id="dispatchKeyframesBtn" class="btn btn-primary">1. 批量生成首帧 + 配音</button>
+                <button id="dispatchAllBtn" class="btn btn-primary">一键全量生产（首帧就绪自动接 I2V）</button>
+                <button id="dispatchVideosBtn" class="btn">仅下发 Wan 图生视频</button>
+                <label style="display:inline-flex;align-items:center;gap:6px;margin:0 0 0 6px;cursor:pointer;">
+                  <input id="epAutoChainInput" type="checkbox" checked />
+                  <span>首帧完成自动接续 I2V</span>
+                </label>
+              </div>
+            </div>
+
+            <!-- Shots Stack -->
+            <div id="shotsContainer" class="shots-stack"></div>
+
+            <div style="margin-top:14px;">
+              <button id="addShotBtn" class="btn">+ 手动添加分镜</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 2: Characters & Voices -->
+    <section id="tab-characters" class="tab-panel hidden">
+      <div class="page-header">
+        <div>
+          <h1>角色定妆与音色库</h1>
+          <p class="page-subtitle">绑定角色参考定妆照（PuLID 锁脸）与参考干声（Fish Speech / CosyVoice2 零样本克隆）</p>
+        </div>
+        <button id="newCharBtn" class="btn btn-primary">+ 新建角色</button>
+      </div>
+
+      <div class="split-layout">
+        <aside class="panel">
+          <div class="panel-title">
+            <span>角色列表</span>
+            <span id="charCountBadge" class="badge">0</span>
+          </div>
+          <div id="charList" class="sidebar-list"></div>
+        </aside>
+
+        <div class="panel">
+          <div class="panel-title">
+            <span id="charFormTitle">编辑角色</span>
+            <button id="deleteCharBtn" class="btn btn-sm btn-danger hidden">删除角色</button>
+          </div>
+          <div class="form-grid">
+            <div class="field">
+              <label for="charIdInput">角色 ID（仅字母数字_-）</label>
+              <input id="charIdInput" type="text" placeholder="heroine_lin" />
+            </div>
+            <div class="field">
+              <label for="charNameInput">角色名称</label>
+              <input id="charNameInput" type="text" placeholder="林晚" />
+            </div>
+            <div class="field">
+              <label for="charEngineInput">配音引擎</label>
+              <select id="charEngineInput">
+                <option value="fish-speech">Fish Speech (默认)</option>
+                <option value="cosyvoice">CosyVoice2</option>
+              </select>
+            </div>
+          </div>
+          <div class="field">
+            <label for="charDescInput">角色小传 / 音色备注</label>
+            <input id="charDescInput" type="text" placeholder="冷峻女主，语速平稳，略带沙哑" />
+          </div>
+          <div class="field">
+            <label for="charAppearanceInput">固定外观英文提示词（派单时自动前置到该角色镜头）</label>
+            <textarea id="charAppearanceInput" rows="2" placeholder="young East Asian woman, silver bob hair, black trench coat, amber eyes"></textarea>
+          </div>
+
+          <div class="form-grid">
+            <div class="panel" style="background:var(--bg-root);">
+              <div class="panel-title"><span>角色定妆照（PuLID 锁脸）</span></div>
+              <div class="field">
+                <label for="charPortraitUrl">定妆照 URL</label>
+                <input id="charPortraitUrl" type="url" placeholder="上传后自动回填或粘贴 URL" />
+              </div>
+              <div class="btn-row" style="margin-bottom:10px;">
+                <label class="btn btn-sm" style="margin:0;cursor:pointer;">
+                  上传定妆照 PNG/JPG
+                  <input id="charPortraitFile" type="file" accept=".png,.jpg,.jpeg,.webp" class="hidden" />
+                </label>
+              </div>
+              <img id="charPortraitPreview" class="media-preview hidden" alt="角色定妆照预览" />
+            </div>
+
+            <div class="panel" style="background:var(--bg-root);">
+              <div class="panel-title"><span>参考干声（TTS 音色克隆）</span></div>
+              <div class="field">
+                <label for="charAudioUrl">参考音频 URL</label>
+                <input id="charAudioUrl" type="url" placeholder="上传 .wav/.mp3 后自动回填" />
+              </div>
+              <div class="btn-row" style="margin-bottom:10px;">
+                <label class="btn btn-sm" style="margin:0;cursor:pointer;">
+                  上传参考音频 WAV/MP3
+                  <input id="charAudioFile" type="file" accept=".wav,.mp3,.flac,.ogg,.m4a" class="hidden" />
+                </label>
+              </div>
+              <audio id="charAudioPreview" class="hidden" controls></audio>
+              <div class="field" style="margin-top:10px;">
+                <label for="charRefText">参考音频对应原文（ref_text，准确填写克隆更稳）</label>
+                <input id="charRefText" type="text" placeholder="这是角色的参考台词原句。" />
+              </div>
+            </div>
+          </div>
+
+          <div class="btn-row" style="margin-top:14px;">
+            <button id="saveCharBtn" class="btn btn-primary">保存角色</button>
+            <input id="testVoiceTextInput" type="text" value="雨夜霓虹下，你迟到了整整四分钟。" style="max-width:340px;" />
+            <button id="testVoiceBtn" class="btn">试听配音</button>
+          </div>
+          <div id="testVoiceResult" class="hidden" style="margin-top:12px;">
+            <span id="testVoiceStatus" class="mono"></span>
+            <audio id="testVoicePlayer" class="hidden" controls style="margin-top:6px;"></audio>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 3: Drive Model Hub -->
+    <section id="tab-models" class="tab-panel hidden">
+      <div class="page-header">
+        <div>
+          <h1>Google Drive 统一模型仓</h1>
+          <p class="page-subtitle">管理 <span class="mono">MyDrive/AI_Studio/</span> 共享仓模型、一键离线拉取与 Civitai 油猴入库队列</p>
+        </div>
+      </div>
+
+      <div class="cards-grid" id="presetBundlesGrid" style="margin-bottom:18px;"></div>
+
+      <div class="split-layout" style="grid-template-columns:1fr 1fr;">
+        <div class="panel">
+          <div class="panel-title"><span>推送自定义离线下载到 Drive（aria2c 队列）</span></div>
+          <div class="field">
+            <label for="dlUrlInput">模型 / 工作流直链 URL</label>
+            <input id="dlUrlInput" type="url" placeholder="https://huggingface.co/... 或 Civitai API 下载直链" />
+          </div>
+          <div class="form-grid">
+            <div class="field">
+              <label for="dlSubdirSelect">目标目录（MyDrive/AI_Studio/...）</label>
+              <select id="dlSubdirSelect">
+                <option value="checkpoints">models/checkpoints (底模)</option>
+                <option value="diffusion_models">models/diffusion_models (Wan2.2/Flux UNET)</option>
+                <option value="text_encoders">models/text_encoders (UMT5/T5XXL)</option>
+                <option value="loras">models/loras (LoRA/DoRA)</option>
+                <option value="vae">models/vae (VAE)</option>
+                <option value="pulid">models/pulid (PuLID)</option>
+                <option value="clip_vision">models/clip_vision</option>
+                <option value="controlnet">models/controlnet</option>
+                <option value="upscale_models">models/upscale_models</option>
+                <option value="workflows">workflows (API JSON)</option>
+                <option value="wildcards">wildcards</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="dlFilenameInput">保存文件名</label>
+              <input id="dlFilenameInput" type="text" placeholder="my_model.safetensors" />
+            </div>
+          </div>
+          <button id="enqueueDownloadBtn" class="btn btn-primary">加入 Drive 离线下载队列</button>
+
+          <hr style="border:none;border-top:1px solid var(--border-subtle);margin:18px 0;" />
+          <div class="panel-title"><span>Civitai 油猴脚本入库配置</span></div>
+          <p style="margin:0 0 8px;font-size:12px;color:var(--text-secondary);">
+            安装仓库里的 <span class="mono">scripts/civitai_to_drive.user.js</span> 后，在油猴菜单设置以下网关地址与你的 <span class="mono">API_KEY</span>，即可在 Civitai 详情页一键离线拉取到 Google Drive：
+          </p>
+          <div id="tampermonkeyHint" class="code-block"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-title">
+            <span>Drive 已同步模型库存</span>
+            <span id="driveSnapshotBadge" class="badge">未上报</span>
+          </div>
+          <div id="driveInventoryBox" class="code-block" style="max-height:360px;overflow:auto;">等待 Colab Worker 上报 MyDrive/AI_Studio 库存...</div>
+        </div>
+      </div>
+
+      <div class="panel" style="margin-top:18px;">
+        <div class="panel-title"><span>离线下载队列记录</span></div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>任务 ID</th>
+                <th>文件名</th>
+                <th>目标路径</th>
+                <th>状态</th>
+                <th>结果 / 错误</th>
+              </tr>
+            </thead>
+            <tbody id="downloadTasksBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 4: Colab Compute & Workers -->
+    <section id="tab-compute" class="tab-panel hidden">
+      <div class="page-header">
+        <div>
+          <h1>Colab 算力池与 Worker 监控</h1>
+          <p class="page-subtitle">Google One Pro + 备用免费账号隔离调度（google-colab-cli）与实时队列任务监控</p>
+        </div>
+      </div>
+
+      <!-- Queue Counters -->
+      <div class="stat-strip">
+        <div class="stat-box">
+          <div class="stat-label">生图队列 (image)</div>
+          <div id="qImageCount" class="stat-value">0</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">视频队列 (video)</div>
+          <div id="qVideoCount" class="stat-value">0</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">配音队列 (audio)</div>
+          <div id="qAudioCount" class="stat-value">0</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">Drive 下载 (download)</div>
+          <div id="qDownloadCount" class="stat-value">0</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">在线 Worker</div>
+          <div id="onlineWorkersCount" class="stat-value">0</div>
+        </div>
+      </div>
+
+      <!-- Google Account Pool (google-colab-cli) -->
+      <div class="panel" style="margin-bottom:18px;">
+        <div class="panel-title">
+          <span>Google 账号池调度（google-colab-cli 多账号隔离）</span>
+          <span id="colabCliBadge" class="badge">检测中...</span>
+        </div>
+        <div class="form-grid" style="margin-bottom:12px;">
+          <div class="field">
+            <label for="accAliasInput">账号别名</label>
+            <input id="accAliasInput" type="text" placeholder="google-one-pro" />
+          </div>
+          <div class="field">
+            <label for="accEmailInput">邮箱备注</label>
+            <input id="accEmailInput" type="text" placeholder="pro@gmail.com" />
+          </div>
+          <div class="field">
+            <label for="accTierInput">账号层级</label>
+            <select id="accTierInput">
+              <option value="pro">Pro / Google One Pro (L4/A100/H100 + 2TB Drive)</option>
+              <option value="free">免费号 (T4 / 离线下载机)</option>
+              <option value="storage">仅 Drive 主存储仓</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="accAuthInput">CLI 认证方式</label>
+            <select id="accAuthInput">
+              <option value="adc">ADC 凭据 JSON（无头 VPS 推荐）</option>
+              <option value="oauth2">OAuth2（需 VPS 终端扫码一次）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="accDriveRootInput">Drive 共享仓路径</label>
+            <input id="accDriveRootInput" type="text" value="/content/drive/MyDrive/AI_Studio" />
+          </div>
+        </div>
+        <div class="btn-row" style="margin-bottom:14px;">
+          <button id="saveColabAccountBtn" class="btn btn-primary">添加 / 更新账号</button>
+          <span style="font-size:12px;color:var(--text-secondary);">提示：也可直接在浏览器打开 <span class="mono">notebooks/colab_studio_worker.ipynb</span> 运行挂载 2TB Drive 并连接本 VPS，无需暴露任何公网隧道。</span>
+        </div>
+
+        <div id="colabAccountsGrid" class="cards-grid"></div>
+      </div>
+
+      <!-- Online Workers -->
+      <div class="panel" style="margin-bottom:18px;">
+        <div class="panel-title"><span>算力 Worker 实时心跳</span></div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Worker ID</th>
+                <th>能力</th>
+                <th>状态</th>
+                <th>当前任务</th>
+                <th>最近心跳</th>
+              </tr>
+            </thead>
+            <tbody id="workersTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Task Queue History -->
+      <div class="panel">
+        <div class="panel-title"><span>最近任务监控（支持失败一键重跑）</span></div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Task ID</th>
+                <th>类型</th>
+                <th>分集 / 分镜</th>
+                <th>状态</th>
+                <th>执行节点</th>
+                <th>结果 / 错误</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="tasksTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 5: Settings -->
+    <section id="tab-settings" class="tab-panel hidden">
+      <div class="page-header">
+        <div>
+          <h1>系统设置与网关自检</h1>
+          <p class="page-subtitle">配置剧本拆解 LLM API 与核对 VPS 基础设施状态</p>
+        </div>
+      </div>
+
+      <div class="split-layout" style="grid-template-columns:1fr 1fr;">
+        <div class="panel">
+          <div class="panel-title"><span>剧本拆解 LLM 配置（OpenAI 兼容接口）</span></div>
+          <div class="field">
+            <label for="llmBaseUrlInput">API Base URL</label>
+            <input id="llmBaseUrlInput" type="url" placeholder="https://api.deepseek.com/v1" />
+          </div>
+          <div class="field">
+            <label for="llmModelInput">Model 名称</label>
+            <input id="llmModelInput" type="text" placeholder="deepseek-chat" />
+          </div>
+          <div class="field">
+            <label for="llmApiKeyInput">API Key（留空表示保留当前已保存密钥）</label>
+            <input id="llmApiKeyInput" type="password" placeholder="sk-..." />
+            <div id="llmKeySavedBadge" class="mono" style="margin-top:6px;color:var(--text-secondary);"></div>
+          </div>
+          <button id="saveLlmConfigBtn" class="btn btn-primary">保存 LLM 配置</button>
+        </div>
+
+        <div class="panel">
+          <div class="panel-title"><span>VPS 控制面健康自检</span></div>
+          <div id="healthDetailsBox" class="code-block">加载中...</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ADC / Command Modal -->
+  <div id="cliModal" class="auth-overlay hidden">
+    <div class="auth-card" style="max-width:620px;">
+      <h1 id="cliModalTitle" style="font-size:17px;">账号凭据与 CLI 调度</h1>
+      <p id="cliModalDesc"></p>
+      <div id="cliModalCommandBox" class="code-block" style="margin-bottom:14px;"></div>
+      <div id="cliAdcUploadWrap" class="field">
+        <label for="cliAdcJsonInput">粘贴 application_default_credentials.json 内容</label>
+        <textarea id="cliAdcJsonInput" rows="5" placeholder='{"client_id": "...", "client_secret": "...", "refresh_token": "...", "type": "authorized_user"}'></textarea>
+      </div>
+      <div class="btn-row">
+        <button id="cliAdcSaveBtn" class="btn btn-primary">保存 ADC 凭据</button>
+        <button id="cliModalCloseBtn" class="btn">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Session Control Modal -->
+  <div id="sessionModal" class="auth-overlay hidden">
+    <div class="auth-card" style="max-width:580px;">
+      <h1 style="font-size:17px;">Colab 算力会话调度</h1>
+      <p>通过 <span class="mono">google-colab-cli</span> 控制账号 <strong id="sessAliasLabel"></strong> 的会话生命周期与 Worker 拉起。</p>
+      <div class="form-grid">
+        <div class="field">
+          <label for="sessNameInput">会话名</label>
+          <input id="sessNameInput" type="text" value="drama-pro" />
+        </div>
+        <div class="field">
+          <label for="sessGpuInput">GPU 型号</label>
+          <select id="sessGpuInput">
+            <option value="L4">L4 (24GB - Pro 性价比首选)</option>
+            <option value="A100">A100 (40/80GB - Wan2.2 14B 主力)</option>
+            <option value="H100">H100 (80GB - 极速出视频)</option>
+            <option value="T4">T4 (16GB - 免费层出图/配音)</option>
+            <option value="CPU">CPU (仅挂载 Drive 离线下载)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="sessCapsInput">Worker 能力角色</label>
+          <select id="sessCapsInput">
+            <option value="image,video">出图 + Wan2.2 视频 (image,video)</option>
+            <option value="image">仅 Flux+PuLID 生图 (image)</option>
+            <option value="image,video,download">全能节点 + 离线下载</option>
+            <option value="download">仅离线下载到 Drive (download)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="sessWanInput">Wan 模型档位</label>
+          <select id="sessWanInput">
+            <option value="14b">Wan 2.2 A14B (L4/A100/H100)</option>
+            <option value="5b">Wan 2.2 TI2V-5B (轻量快速)</option>
+          </select>
+        </div>
+      </div>
+      <div class="field">
+        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+          <input id="sessHighMemInput" type="checkbox" />
+          <span>请求高内存实例 (--high-mem，Pro 推荐用于 Wan2.2 14B)</span>
+        </label>
+      </div>
+      <div id="sessResultBox" class="code-block hidden" style="margin-bottom:12px;max-height:140px;overflow:auto;"></div>
+      <div class="btn-row">
+        <button id="sessStartSubmitBtn" class="btn btn-primary">1. 分配 GPU 实例</button>
+        <button id="sessBootstrapBtn" class="btn">2. 拉起 Worker</button>
+        <button id="sessUrlBtn" class="btn">获取 Colab URL</button>
+        <button id="sessStopBtn" class="btn btn-danger">停止释放 CCU</button>
+        <button id="sessModalCloseBtn" class="btn">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toastRack" class="toast-rack"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
